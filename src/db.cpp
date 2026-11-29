@@ -53,7 +53,6 @@ void DB::load_existing_sstables() {
             }
         }
 
-        // For L1+, sort files strictly by min_key for binary search
         if (lvl >= 1) {
             std::sort(levels_[lvl].begin(), levels_[lvl].end(),
                       [](const auto& a, const auto& b) { return a->min_key() < b->min_key(); });
@@ -68,7 +67,6 @@ std::filesystem::path DB::make_sst_path(size_t level, uint64_t id) const {
 }
 
 size_t DB::level_max_bytes(size_t level) const noexcept {
-    // L1 max = 4x MemTable size, L2 = 16x, L3 = 64x
     size_t multiplier = 1;
     for (size_t i = 0; i < level; ++i) {
         multiplier *= 4;
@@ -84,26 +82,33 @@ bool DB::has_data_below(size_t level) const noexcept {
 }
 
 void DB::put(const std::string& key, const std::string& value) {
+    std::unique_lock lock(rw_mutex_);
     ++seq_;
     active_wal_->append_put(key, value, seq_);
     active_memtable_->put(key, value, seq_);
 
     if (active_memtable_->approx_size_bytes() >= memtable_limit_bytes_) {
-        flush();
+        flush_unlocked();
     }
 }
 
 void DB::remove(const std::string& key) {
+    std::unique_lock lock(rw_mutex_);
     ++seq_;
     active_wal_->append_remove(key, seq_);
     active_memtable_->remove(key, seq_);
 
     if (active_memtable_->approx_size_bytes() >= memtable_limit_bytes_) {
-        flush();
+        flush_unlocked();
     }
 }
 
 void DB::flush() {
+    std::unique_lock lock(rw_mutex_);
+    flush_unlocked();
+}
+
+void DB::flush_unlocked() {
     if (active_memtable_->count() == 0) {
         return;
     }
@@ -119,10 +124,15 @@ void DB::flush() {
     active_memtable_->clear();
     active_wal_ = std::make_unique<WAL>(wal_path);
 
-    maybe_compact();
+    maybe_compact_unlocked();
 }
 
 void DB::maybe_compact() {
+    std::unique_lock lock(rw_mutex_);
+    maybe_compact_unlocked();
+}
+
+void DB::maybe_compact_unlocked() {
     if (levels_[0].size() >= l0_compaction_trigger_) {
         compact_l0_to_l1();
     }
@@ -141,7 +151,6 @@ void DB::maybe_compact() {
 void DB::compact_l0_to_l1() {
     if (levels_[0].empty()) return;
 
-    // 1. Find overall [min_key, max_key] covered by all L0 files
     std::string min_k = levels_[0].front()->min_key();
     std::string max_k = levels_[0].front()->max_key();
     for (const auto& sst : levels_[0]) {
@@ -149,7 +158,6 @@ void DB::compact_l0_to_l1() {
         if (sst->max_key() > max_k) max_k = sst->max_key();
     }
 
-    // 2. Collect all L0 files + all overlapping L1 files
     auto overlapping_l1 = CompactionEngine::find_overlapping(levels_[1], min_k, max_k);
 
     std::vector<std::shared_ptr<SSTable>> inputs = levels_[0];
@@ -161,11 +169,9 @@ void DB::compact_l0_to_l1() {
         return {id, make_sst_path(1, id)};
     };
 
-    // Target L1 SSTable size = half of MemTable limit so multiple disjoint SSTables form cleanly
     const size_t target_bytes = std::max<size_t>(1024, memtable_limit_bytes_ / 2);
     auto merged = CompactionEngine::merge_sstables(inputs, factory, target_bytes, drop_tombstones);
 
-    // 3. Remove compacted L1 files and insert new disjoint L1 files
     std::unordered_set<uint64_t> compacted_l1_ids;
     for (const auto& sst : overlapping_l1) {
         compacted_l1_ids.insert(sst->id());
@@ -181,7 +187,6 @@ void DB::compact_l0_to_l1() {
     std::sort(updated_l1.begin(), updated_l1.end(),
               [](const auto& a, const auto& b) { return a->min_key() < b->min_key(); });
 
-    // 4. Delete old SSTable files from disk & update level vectors
     for (const auto& sst : inputs) {
         std::error_code ec;
         std::filesystem::remove(sst->path(), ec);
@@ -195,7 +200,6 @@ void DB::compact_l0_to_l1() {
 void DB::compact_level_to_next(size_t level) {
     if (levels_[level].empty() || level + 1 >= MAX_LEVELS) return;
 
-    // Baseline static policy: pick the first SSTable in `level` (Step 12 replaces this with LinUCB!)
     auto candidate = levels_[level].front();
     const size_t next_lvl = level + 1;
 
@@ -241,13 +245,13 @@ void DB::compact_level_to_next(size_t level) {
 }
 
 std::optional<std::string> DB::get(const std::string& key) const {
-    // 1. Active MemTable in RAM
+    std::shared_lock lock(rw_mutex_);
+
     auto mem_entry = active_memtable_->get(key);
     if (mem_entry.has_value()) {
         return mem_entry->is_deleted ? std::nullopt : std::optional<std::string>(mem_entry->value);
     }
 
-    // 2. L0 SSTables (newest to oldest, may overlap)
     for (auto it = levels_[0].rbegin(); it != levels_[0].rend(); ++it) {
         auto sst_entry = (*it)->get(key);
         if (sst_entry.has_value()) {
@@ -255,7 +259,6 @@ std::optional<std::string> DB::get(const std::string& key) const {
         }
     }
 
-    // 3. L1..L3 SSTables (strictly sorted & non-overlapping -> binary search 1 candidate file)
     for (size_t lvl = 1; lvl < MAX_LEVELS; ++lvl) {
         const auto& files = levels_[lvl];
         if (files.empty()) continue;
@@ -279,6 +282,36 @@ std::optional<std::string> DB::get(const std::string& key) const {
     }
 
     return std::nullopt;
+}
+
+size_t DB::memtable_bytes() const {
+    std::shared_lock lock(rw_mutex_);
+    return active_memtable_->approx_size_bytes();
+}
+
+size_t DB::memtable_count() const {
+    std::shared_lock lock(rw_mutex_);
+    return active_memtable_->count();
+}
+
+size_t DB::level_file_count(size_t level) const {
+    std::shared_lock lock(rw_mutex_);
+    return level < MAX_LEVELS ? levels_[level].size() : 0;
+}
+
+std::vector<std::shared_ptr<SSTable>> DB::level_files(size_t level) const {
+    std::shared_lock lock(rw_mutex_);
+    return levels_.at(level);
+}
+
+uint64_t DB::current_seq() const {
+    std::shared_lock lock(rw_mutex_);
+    return seq_;
+}
+
+uint64_t DB::total_compactions() const {
+    std::shared_lock lock(rw_mutex_);
+    return total_compactions_;
 }
 
 } // namespace lsm
