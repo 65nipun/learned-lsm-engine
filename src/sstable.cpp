@@ -6,9 +6,11 @@
 namespace lsm {
 
 namespace {
-constexpr uint64_t SSTABLE_MAGIC = 0x4C534D5353543033ULL; // "LSMSST03"
+constexpr uint64_t SSTABLE_MAGIC = 0x4C534D5353543034ULL; // "LSMSST04" (supports Standard or Learned Filter)
 constexpr size_t SPARSE_INTERVAL = 32;
-constexpr size_t FOOTER_SIZE = 40; // [index_offset][filter_offset][entry_count][tombstone_count][magic]
+constexpr size_t FOOTER_SIZE = 48; // [index_off][filter_off][entry_cnt][tomb_cnt][filter_type][magic]
+constexpr uint64_t FILTER_STANDARD = 0;
+constexpr uint64_t FILTER_LEARNED = 1;
 } // namespace
 
 SSTable::Iterator::Iterator(const std::filesystem::path& filepath, uint64_t data_end_offset)
@@ -31,7 +33,7 @@ void SSTable::Iterator::next() {
     uint32_t key_len = 0;
     uint32_t val_len = 0;
 
-    if (!in_.read(reinterpret_cast<char*>(&seq), sizeof(seq)) ||
+    if (!in.read(reinterpret_cast<char*>(&seq), sizeof(seq)) ||
         !in_.read(reinterpret_cast<char*>(&deleted_flag), sizeof(deleted_flag)) ||
         !in_.read(reinterpret_cast<char*>(&key_len), sizeof(key_len))) {
         valid_ = false;
@@ -63,21 +65,23 @@ std::shared_ptr<SSTable> SSTable::build_from_memtable(
     const MemTable& memtable,
     const std::filesystem::path& filepath,
     uint64_t id,
-    size_t bloom_bits_per_key) {
+    size_t bloom_bits_per_key,
+    const std::filesystem::path& learned_weights_path) {
 
     std::vector<std::pair<std::string, Entry>> sorted;
     sorted.reserve(memtable.count());
     for (const auto& [k, e] : memtable.entries()) {
         sorted.emplace_back(k, e);
     }
-    return build_from_sorted_entries(sorted, filepath, id, bloom_bits_per_key);
+    return build_from_sorted_entries(sorted, filepath, id, bloom_bits_per_key, learned_weights_path);
 }
 
 std::shared_ptr<SSTable> SSTable::build_from_sorted_entries(
     const std::vector<std::pair<std::string, Entry>>& sorted_entries,
     const std::filesystem::path& filepath,
     uint64_t id,
-    size_t bloom_bits_per_key) {
+    size_t bloom_bits_per_key,
+    const std::filesystem::path& learned_weights_path) {
 
     if (sorted_entries.empty()) {
         throw std::invalid_argument("Cannot build SSTable from empty entries");
@@ -92,7 +96,18 @@ std::shared_ptr<SSTable> SSTable::build_from_sorted_entries(
     sst->min_key_ = sorted_entries.front().first;
     sst->max_key_ = sorted_entries.back().first;
     sst->entry_count_ = sorted_entries.size();
-    sst->bloom_filter_ = BloomFilter(sorted_entries.size(), bloom_bits_per_key);
+
+    if (!learned_weights_path.empty() && sst->learned_filter_.load_model(learned_weights_path)) {
+        sst->use_learned_filter_ = true;
+    } else {
+        sst->use_learned_filter_ = false;
+        sst->bloom_filter_ = BloomFilter(sorted_entries.size(), bloom_bits_per_key);
+    }
+
+    std::vector<std::string> all_keys;
+    if (sst->use_learned_filter_) {
+        all_keys.reserve(sorted_entries.size());
+    }
 
     size_t idx = 0;
     for (const auto& [key, entry] : sorted_entries) {
@@ -101,7 +116,11 @@ std::shared_ptr<SSTable> SSTable::build_from_sorted_entries(
         if (idx % SPARSE_INTERVAL == 0) {
             sst->sparse_index_.push_back(IndexEntry{key, current_offset});
         }
-        sst->bloom_filter_.add(key);
+        if (sst->use_learned_filter_) {
+            all_keys.push_back(key);
+        } else {
+            sst->bloom_filter_.add(key);
+        }
         if (entry.is_deleted) {
             ++sst->tombstone_count_;
         }
@@ -119,6 +138,10 @@ std::shared_ptr<SSTable> SSTable::build_from_sorted_entries(
             out.write(entry.value.data(), static_cast<std::streamsize>(val_len));
         }
         ++idx;
+    }
+
+    if (sst->use_learned_filter_) {
+        sst->learned_filter_.build(all_keys, 0.5f, 8);
     }
 
     // Sparse Index Block
@@ -141,19 +164,23 @@ std::shared_ptr<SSTable> SSTable::build_from_sorted_entries(
         out.write(reinterpret_cast<const char*>(&item.offset), sizeof(item.offset));
     }
 
-    // Bloom Filter Block
+    // Filter Block (Standard or Learned)
     const auto filter_offset = static_cast<uint64_t>(out.tellp());
-    const auto filter_bytes = sst->bloom_filter_.serialize();
+    const auto filter_bytes = sst->use_learned_filter_
+        ? sst->learned_filter_.serialize()
+        : sst->bloom_filter_.serialize();
     const auto filter_len = static_cast<uint32_t>(filter_bytes.size());
     out.write(reinterpret_cast<const char*>(&filter_len), sizeof(filter_len));
     out.write(reinterpret_cast<const char*>(filter_bytes.data()),
               static_cast<std::streamsize>(filter_len));
 
-    // 40-byte Footer
+    // 48-byte Footer
+    const uint64_t filter_type = sst->use_learned_filter_ ? FILTER_LEARNED : FILTER_STANDARD;
     out.write(reinterpret_cast<const char*>(&index_offset), sizeof(index_offset));
     out.write(reinterpret_cast<const char*>(&filter_offset), sizeof(filter_offset));
     out.write(reinterpret_cast<const char*>(&sst->entry_count_), sizeof(sst->entry_count_));
     out.write(reinterpret_cast<const char*>(&sst->tombstone_count_), sizeof(sst->tombstone_count_));
+    out.write(reinterpret_cast<const char*>(&filter_type), sizeof(filter_type));
     out.write(reinterpret_cast<const char*>(&SSTABLE_MAGIC), sizeof(SSTABLE_MAGIC));
 
     sst->file_size_bytes_ = static_cast<uint64_t>(out.tellp());
@@ -177,12 +204,14 @@ std::shared_ptr<SSTable> SSTable::open(const std::filesystem::path& filepath, ui
     uint64_t filter_offset = 0;
     uint64_t entry_count = 0;
     uint64_t tombstone_count = 0;
+    uint64_t filter_type = 0;
     uint64_t magic = 0;
 
     in.read(reinterpret_cast<char*>(&index_offset), sizeof(index_offset));
     in.read(reinterpret_cast<char*>(&filter_offset), sizeof(filter_offset));
     in.read(reinterpret_cast<char*>(&entry_count), sizeof(entry_count));
     in.read(reinterpret_cast<char*>(&tombstone_count), sizeof(tombstone_count));
+    in.read(reinterpret_cast<char*>(&filter_type), sizeof(filter_type));
     in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
 
     if (magic != SSTABLE_MAGIC) {
@@ -194,6 +223,7 @@ std::shared_ptr<SSTable> SSTable::open(const std::filesystem::path& filepath, ui
     sst->entry_count_ = entry_count;
     sst->tombstone_count_ = tombstone_count;
     sst->data_end_offset_ = index_offset;
+    sst->use_learned_filter_ = (filter_type == FILTER_LEARNED);
 
     in.seekg(static_cast<std::streamoff>(index_offset));
 
@@ -226,7 +256,12 @@ std::shared_ptr<SSTable> SSTable::open(const std::filesystem::path& filepath, ui
     in.read(reinterpret_cast<char*>(&filter_len), sizeof(filter_len));
     std::vector<uint8_t> filter_buf(filter_len);
     in.read(reinterpret_cast<char*>(filter_buf.data()), static_cast<std::streamsize>(filter_len));
-    sst->bloom_filter_ = BloomFilter::deserialize(filter_buf);
+
+    if (sst->use_learned_filter_) {
+        sst->learned_filter_ = LearnedBloomFilter::deserialize(filter_buf);
+    } else {
+        sst->bloom_filter_ = BloomFilter::deserialize(filter_buf);
+    }
 
     return sst;
 }
@@ -236,7 +271,11 @@ std::optional<Entry> SSTable::get(const std::string& key) const {
         return std::nullopt;
     }
 
-    if (!bloom_filter_.might_contain(key)) {
+    const bool maybe_present = use_learned_filter_
+        ? learned_filter_.might_contain(key)
+        : bloom_filter_.might_contain(key);
+
+    if (!maybe_present) {
         bloom_rejects_.fetch_add(1, std::memory_order_relaxed);
         return std::nullopt;
     }

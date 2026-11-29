@@ -13,7 +13,6 @@ struct HeapNode {
     size_t iter_idx;
 };
 
-// Min-heap comparator: smallest key first; for identical keys, HIGHEST seq first
 struct HeapNodeGreater {
     bool operator()(const HeapNode& a, const HeapNode& b) const {
         if (a.key != b.key) {
@@ -49,7 +48,8 @@ MergeResult CompactionEngine::merge_sstables(
     const std::function<std::pair<uint64_t, std::filesystem::path>()>& next_file_factory,
     size_t target_file_bytes,
     bool drop_tombstones,
-    size_t bloom_bits_per_key) {
+    size_t bloom_bits_per_key,
+    const std::filesystem::path& learned_weights_path) {
 
     const auto start_time = std::chrono::steady_clock::now();
 
@@ -82,7 +82,7 @@ MergeResult CompactionEngine::merge_sstables(
         if (current_chunk.empty()) return;
         auto [new_id, new_path] = next_file_factory();
         auto sst = SSTable::build_from_sorted_entries(
-            current_chunk, new_path, new_id, bloom_bits_per_key);
+            current_chunk, new_path, new_id, bloom_bits_per_key, learned_weights_path);
         result.stats.bytes_written += sst->file_size_bytes();
         result.new_sstables.push_back(std::move(sst));
         current_chunk.clear();
@@ -99,7 +99,6 @@ MergeResult CompactionEngine::merge_sstables(
             iters[idx].next();
         }
 
-        // Deduplicate: skip older versions of the same key
         if (has_last_key && top.key == last_emitted_key) {
             continue;
         }
@@ -107,7 +106,6 @@ MergeResult CompactionEngine::merge_sstables(
         has_last_key = true;
         ++result.stats.keys_merged;
 
-        // Purge tombstone if compacting into the deepest non-empty level
         if (top.entry.is_deleted && drop_tombstones) {
             ++result.stats.tombstones_dropped;
             continue;

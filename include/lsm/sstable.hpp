@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lsm/bloom_filter.hpp"
+#include "lsm/learned_filter.hpp"
 #include "lsm/memtable.hpp"
 #include <atomic>
 #include <cstdint>
@@ -21,7 +22,6 @@ struct IndexEntry {
 
 class SSTable {
 public:
-    // Forward streaming iterator over all records in an SSTable
     class Iterator {
     public:
         Iterator(const std::filesystem::path& filepath, uint64_t data_end_offset);
@@ -43,13 +43,15 @@ public:
         const MemTable& memtable,
         const std::filesystem::path& filepath,
         uint64_t id,
-        size_t bloom_bits_per_key = 10);
+        size_t bloom_bits_per_key = 10,
+        const std::filesystem::path& learned_weights_path = {});
 
     static std::shared_ptr<SSTable> build_from_sorted_entries(
         const std::vector<std::pair<std::string, Entry>>& sorted_entries,
         const std::filesystem::path& filepath,
         uint64_t id,
-        size_t bloom_bits_per_key = 10);
+        size_t bloom_bits_per_key = 10,
+        const std::filesystem::path& learned_weights_path = {});
 
     static std::shared_ptr<SSTable> open(const std::filesystem::path& filepath, uint64_t id);
 
@@ -63,7 +65,10 @@ public:
     uint64_t entry_count() const noexcept { return entry_count_; }
     uint64_t tombstone_count() const noexcept { return tombstone_count_; }
     uint64_t file_size_bytes() const noexcept { return file_size_bytes_; }
-    size_t filter_memory_bytes() const noexcept { return bloom_filter_.memory_bytes(); }
+    size_t filter_memory_bytes() const noexcept {
+        return use_learned_filter_ ? learned_filter_.memory_bytes() : bloom_filter_.memory_bytes();
+    }
+    bool uses_learned_filter() const noexcept { return use_learned_filter_; }
 
     uint64_t disk_seeks() const noexcept { return disk_seeks_.load(); }
     uint64_t bloom_rejects() const noexcept { return bloom_rejects_.load(); }
@@ -81,7 +86,10 @@ private:
     uint64_t data_end_offset_ = 0;
     uint64_t file_size_bytes_ = 0;
     std::vector<IndexEntry> sparse_index_;
+
+    bool use_learned_filter_ = false;
     BloomFilter bloom_filter_;
+    LearnedBloomFilter learned_filter_;
 
     mutable std::atomic<uint64_t> disk_seeks_{0};
     mutable std::atomic<uint64_t> bloom_rejects_{0};

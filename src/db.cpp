@@ -8,10 +8,14 @@ namespace lsm {
 
 DB::DB(const std::filesystem::path& db_dir,
        size_t memtable_limit_bytes,
-       size_t l0_compaction_trigger)
+       size_t l0_compaction_trigger,
+       CompactionPolicy policy,
+       const std::filesystem::path& learned_weights_path)
     : db_dir_(db_dir),
       memtable_limit_bytes_(memtable_limit_bytes),
-      l0_compaction_trigger_(l0_compaction_trigger) {
+      l0_compaction_trigger_(l0_compaction_trigger),
+      policy_(policy),
+      learned_weights_path_(learned_weights_path) {
 
     std::filesystem::create_directories(db_dir_);
     for (size_t lvl = 0; lvl < MAX_LEVELS; ++lvl) {
@@ -84,6 +88,7 @@ bool DB::has_data_below(size_t level) const noexcept {
 void DB::put(const std::string& key, const std::string& value) {
     std::unique_lock lock(rw_mutex_);
     ++seq_;
+    ++write_ops_;
     active_wal_->append_put(key, value, seq_);
     active_memtable_->put(key, value, seq_);
 
@@ -95,6 +100,7 @@ void DB::put(const std::string& key, const std::string& value) {
 void DB::remove(const std::string& key) {
     std::unique_lock lock(rw_mutex_);
     ++seq_;
+    ++write_ops_;
     active_wal_->append_remove(key, seq_);
     active_memtable_->remove(key, seq_);
 
@@ -116,7 +122,8 @@ void DB::flush_unlocked() {
     const uint64_t sst_id = next_sst_id_++;
     const auto sst_path = make_sst_path(0, sst_id);
 
-    auto sst = SSTable::build_from_memtable(*active_memtable_, sst_path, sst_id);
+    auto sst = SSTable::build_from_memtable(
+        *active_memtable_, sst_path, sst_id, 10, learned_weights_path_);
     levels_[0].push_back(sst);
 
     const auto wal_path = db_dir_ / "active.wal";
@@ -170,7 +177,8 @@ void DB::compact_l0_to_l1() {
     };
 
     const size_t target_bytes = std::max<size_t>(1024, memtable_limit_bytes_ / 2);
-    auto merged = CompactionEngine::merge_sstables(inputs, factory, target_bytes, drop_tombstones);
+    auto merged = CompactionEngine::merge_sstables(
+        inputs, factory, target_bytes, drop_tombstones, 10, learned_weights_path_);
 
     std::unordered_set<uint64_t> compacted_l1_ids;
     for (const auto& sst : overlapping_l1) {
@@ -195,14 +203,25 @@ void DB::compact_l0_to_l1() {
     levels_[0].clear();
     levels_[1] = std::move(updated_l1);
     ++total_compactions_;
+    total_compaction_bytes_written_ += merged.stats.bytes_written;
 }
 
 void DB::compact_level_to_next(size_t level) {
     if (levels_[level].empty() || level + 1 >= MAX_LEVELS) return;
 
-    auto candidate = levels_[level].front();
     const size_t next_lvl = level + 1;
+    const uint64_t r_ops = read_ops_.load(std::memory_order_relaxed);
 
+    size_t chosen_idx = 0;
+    std::array<double, LinUCBScheduler::DIM> chosen_ctx{};
+
+    if (policy_ == CompactionPolicy::LEARNED_BANDIT) {
+        chosen_idx = bandit_.select_candidate(levels_[level], levels_[next_lvl], r_ops, write_ops_);
+        chosen_ctx = LinUCBScheduler::extract_context(
+            levels_[level][chosen_idx], levels_[next_lvl], r_ops, write_ops_);
+    }
+
+    auto candidate = levels_[level][chosen_idx];
     auto overlapping_next = CompactionEngine::find_overlapping(
         levels_[next_lvl], candidate->min_key(), candidate->max_key());
 
@@ -217,7 +236,12 @@ void DB::compact_level_to_next(size_t level) {
     };
 
     const size_t target_bytes = std::max<size_t>(1024, memtable_limit_bytes_ / 2);
-    auto merged = CompactionEngine::merge_sstables(inputs, factory, target_bytes, drop_tombstones);
+    auto merged = CompactionEngine::merge_sstables(
+        inputs, factory, target_bytes, drop_tombstones, 10, learned_weights_path_);
+
+    if (policy_ == CompactionPolicy::LEARNED_BANDIT) {
+        bandit_.update(chosen_ctx, merged.stats);
+    }
 
     std::unordered_set<uint64_t> compacted_next_ids;
     for (const auto& sst : overlapping_next) {
@@ -239,12 +263,14 @@ void DB::compact_level_to_next(size_t level) {
         std::filesystem::remove(sst->path(), ec);
     }
 
-    levels_[level].erase(levels_[level].begin());
+    levels_[level].erase(levels_[level].begin() + static_cast<std::ptrdiff_t>(chosen_idx));
     levels_[next_lvl] = std::move(updated_next);
     ++total_compactions_;
+    total_compaction_bytes_written_ += merged.stats.bytes_written;
 }
 
 std::optional<std::string> DB::get(const std::string& key) const {
+    read_ops_.fetch_add(1, std::memory_order_relaxed);
     std::shared_lock lock(rw_mutex_);
 
     auto mem_entry = active_memtable_->get(key);
@@ -312,6 +338,49 @@ uint64_t DB::current_seq() const {
 uint64_t DB::total_compactions() const {
     std::shared_lock lock(rw_mutex_);
     return total_compactions_;
+}
+
+uint64_t DB::total_compaction_bytes_written() const {
+    std::shared_lock lock(rw_mutex_);
+    return total_compaction_bytes_written_;
+}
+
+size_t DB::total_filter_memory_bytes() const {
+    std::shared_lock lock(rw_mutex_);
+    size_t total = 0;
+    for (size_t lvl = 0; lvl < MAX_LEVELS; ++lvl) {
+        for (const auto& sst : levels_[lvl]) {
+            total += sst->filter_memory_bytes();
+        }
+    }
+    return total;
+}
+
+uint64_t DB::total_disk_seeks() const {
+    std::shared_lock lock(rw_mutex_);
+    uint64_t total = 0;
+    for (size_t lvl = 0; lvl < MAX_LEVELS; ++lvl) {
+        for (const auto& sst : levels_[lvl]) {
+            total += sst->disk_seeks();
+        }
+    }
+    return total;
+}
+
+uint64_t DB::total_filter_rejects() const {
+    std::shared_lock lock(rw_mutex_);
+    uint64_t total = 0;
+    for (size_t lvl = 0; lvl < MAX_LEVELS; ++lvl) {
+        for (const auto& sst : levels_[lvl]) {
+            total += sst->bloom_rejects();
+        }
+    }
+    return total;
+}
+
+double DB::bandit_cumulative_reward() const {
+    std::shared_lock lock(rw_mutex_);
+    return bandit_.cumulative_reward();
 }
 
 } // namespace lsm
