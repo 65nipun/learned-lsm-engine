@@ -1,23 +1,25 @@
 #include "lsm/db.hpp"
 #include <algorithm>
-#include <cstdio>
 #include <iomanip>
 #include <sstream>
+#include <unordered_set>
 
 namespace lsm {
 
-DB::DB(const std::filesystem::path& db_dir, size_t memtable_limit_bytes)
+DB::DB(const std::filesystem::path& db_dir,
+       size_t memtable_limit_bytes,
+       size_t l0_compaction_trigger)
     : db_dir_(db_dir),
-      l0_dir_(db_dir / "L0"),
-      memtable_limit_bytes_(memtable_limit_bytes) {
+      memtable_limit_bytes_(memtable_limit_bytes),
+      l0_compaction_trigger_(l0_compaction_trigger) {
 
     std::filesystem::create_directories(db_dir_);
-    std::filesystem::create_directories(l0_dir_);
+    for (size_t lvl = 0; lvl < MAX_LEVELS; ++lvl) {
+        std::filesystem::create_directories(db_dir_ / ("L" + std::to_string(lvl)));
+    }
 
-    // 1. Reload any existing L0 SSTables from disk
     load_existing_sstables();
 
-    // 2. Recover any unflushed writes from active.wal
     active_memtable_ = std::make_unique<MemTable>();
     const auto wal_path = db_dir_ / "active.wal";
     uint64_t wal_max_seq = WAL::recover(wal_path, *active_memtable_);
@@ -25,40 +27,60 @@ DB::DB(const std::filesystem::path& db_dir, size_t memtable_limit_bytes)
         seq_ = wal_max_seq;
     }
 
-    // 3. Open WAL for new incoming writes
     active_wal_ = std::make_unique<WAL>(wal_path);
 }
 
 void DB::load_existing_sstables() {
-    std::vector<std::pair<uint64_t, std::filesystem::path>> found;
+    for (size_t lvl = 0; lvl < MAX_LEVELS; ++lvl) {
+        const auto lvl_dir = db_dir_ / ("L" + std::to_string(lvl));
+        std::vector<std::pair<uint64_t, std::filesystem::path>> found;
 
-    for (const auto& entry : std::filesystem::directory_iterator(l0_dir_)) {
-        if (entry.is_regular_file() && entry.path().extension() == ".sst") {
-            const std::string stem = entry.path().stem().string();
-            uint64_t id = std::stoull(stem);
-            found.emplace_back(id, entry.path());
+        for (const auto& entry : std::filesystem::directory_iterator(lvl_dir)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".sst") {
+                uint64_t id = std::stoull(entry.path().stem().string());
+                found.emplace_back(id, entry.path());
+            }
         }
-    }
 
-    std::sort(found.begin(), found.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::sort(found.begin(), found.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    for (const auto& [id, path] : found) {
-        auto sst = SSTable::open(path, id);
-        l0_sstables_.push_back(sst);
-        if (id >= next_sst_id_) {
-            next_sst_id_ = id + 1;
+        for (const auto& [id, path] : found) {
+            auto sst = SSTable::open(path, id);
+            levels_[lvl].push_back(sst);
+            if (id >= next_sst_id_) {
+                next_sst_id_ = id + 1;
+            }
+        }
+
+        // For L1+, sort files strictly by min_key for binary search
+        if (lvl >= 1) {
+            std::sort(levels_[lvl].begin(), levels_[lvl].end(),
+                      [](const auto& a, const auto& b) { return a->min_key() < b->min_key(); });
         }
     }
 }
 
-std::filesystem::path DB::make_sst_path(uint64_t level, uint64_t id) const {
+std::filesystem::path DB::make_sst_path(size_t level, uint64_t id) const {
     std::ostringstream oss;
     oss << std::setw(6) << std::setfill('0') << id << ".sst";
-    if (level == 0) {
-        return l0_dir_ / oss.str();
-    }
     return db_dir_ / ("L" + std::to_string(level)) / oss.str();
+}
+
+size_t DB::level_max_bytes(size_t level) const noexcept {
+    // L1 max = 4x MemTable size, L2 = 16x, L3 = 64x
+    size_t multiplier = 1;
+    for (size_t i = 0; i < level; ++i) {
+        multiplier *= 4;
+    }
+    return memtable_limit_bytes_ * multiplier;
+}
+
+bool DB::has_data_below(size_t level) const noexcept {
+    for (size_t l = level + 1; l < MAX_LEVELS; ++l) {
+        if (!levels_[l].empty()) return true;
+    }
+    return false;
 }
 
 void DB::put(const std::string& key, const std::string& value) {
@@ -89,29 +111,170 @@ void DB::flush() {
     const uint64_t sst_id = next_sst_id_++;
     const auto sst_path = make_sst_path(0, sst_id);
 
-    // 1. Write sorted MemTable to L0/<id>.sst on disk
     auto sst = SSTable::build_from_memtable(*active_memtable_, sst_path, sst_id);
-    l0_sstables_.push_back(sst);
+    levels_[0].push_back(sst);
 
-    // 2. Delete old WAL and start a fresh MemTable + WAL
     const auto wal_path = db_dir_ / "active.wal";
     active_wal_->close_and_remove();
     active_memtable_->clear();
     active_wal_ = std::make_unique<WAL>(wal_path);
+
+    maybe_compact();
+}
+
+void DB::maybe_compact() {
+    if (levels_[0].size() >= l0_compaction_trigger_) {
+        compact_l0_to_l1();
+    }
+
+    for (size_t lvl = 1; lvl + 1 < MAX_LEVELS; ++lvl) {
+        size_t total_bytes = 0;
+        for (const auto& sst : levels_[lvl]) {
+            total_bytes += sst->file_size_bytes();
+        }
+        if (total_bytes > level_max_bytes(lvl)) {
+            compact_level_to_next(lvl);
+        }
+    }
+}
+
+void DB::compact_l0_to_l1() {
+    if (levels_[0].empty()) return;
+
+    // 1. Find overall [min_key, max_key] covered by all L0 files
+    std::string min_k = levels_[0].front()->min_key();
+    std::string max_k = levels_[0].front()->max_key();
+    for (const auto& sst : levels_[0]) {
+        if (sst->min_key() < min_k) min_k = sst->min_key();
+        if (sst->max_key() > max_k) max_k = sst->max_key();
+    }
+
+    // 2. Collect all L0 files + all overlapping L1 files
+    auto overlapping_l1 = CompactionEngine::find_overlapping(levels_[1], min_k, max_k);
+
+    std::vector<std::shared_ptr<SSTable>> inputs = levels_[0];
+    inputs.insert(inputs.end(), overlapping_l1.begin(), overlapping_l1.end());
+
+    const bool drop_tombstones = !has_data_below(1);
+    auto factory = [this]() -> std::pair<uint64_t, std::filesystem::path> {
+        uint64_t id = next_sst_id_++;
+        return {id, make_sst_path(1, id)};
+    };
+
+    // Target L1 SSTable size = half of MemTable limit so multiple disjoint SSTables form cleanly
+    const size_t target_bytes = std::max<size_t>(1024, memtable_limit_bytes_ / 2);
+    auto merged = CompactionEngine::merge_sstables(inputs, factory, target_bytes, drop_tombstones);
+
+    // 3. Remove compacted L1 files and insert new disjoint L1 files
+    std::unordered_set<uint64_t> compacted_l1_ids;
+    for (const auto& sst : overlapping_l1) {
+        compacted_l1_ids.insert(sst->id());
+    }
+
+    std::vector<std::shared_ptr<SSTable>> updated_l1;
+    for (const auto& sst : levels_[1]) {
+        if (!compacted_l1_ids.contains(sst->id())) {
+            updated_l1.push_back(sst);
+        }
+    }
+    updated_l1.insert(updated_l1.end(), merged.new_sstables.begin(), merged.new_sstables.end());
+    std::sort(updated_l1.begin(), updated_l1.end(),
+              [](const auto& a, const auto& b) { return a->min_key() < b->min_key(); });
+
+    // 4. Delete old SSTable files from disk & update level vectors
+    for (const auto& sst : inputs) {
+        std::error_code ec;
+        std::filesystem::remove(sst->path(), ec);
+    }
+
+    levels_[0].clear();
+    levels_[1] = std::move(updated_l1);
+    ++total_compactions_;
+}
+
+void DB::compact_level_to_next(size_t level) {
+    if (levels_[level].empty() || level + 1 >= MAX_LEVELS) return;
+
+    // Baseline static policy: pick the first SSTable in `level` (Step 12 replaces this with LinUCB!)
+    auto candidate = levels_[level].front();
+    const size_t next_lvl = level + 1;
+
+    auto overlapping_next = CompactionEngine::find_overlapping(
+        levels_[next_lvl], candidate->min_key(), candidate->max_key());
+
+    std::vector<std::shared_ptr<SSTable>> inputs;
+    inputs.push_back(candidate);
+    inputs.insert(inputs.end(), overlapping_next.begin(), overlapping_next.end());
+
+    const bool drop_tombstones = !has_data_below(next_lvl);
+    auto factory = [this, next_lvl]() -> std::pair<uint64_t, std::filesystem::path> {
+        uint64_t id = next_sst_id_++;
+        return {id, make_sst_path(next_lvl, id)};
+    };
+
+    const size_t target_bytes = std::max<size_t>(1024, memtable_limit_bytes_ / 2);
+    auto merged = CompactionEngine::merge_sstables(inputs, factory, target_bytes, drop_tombstones);
+
+    std::unordered_set<uint64_t> compacted_next_ids;
+    for (const auto& sst : overlapping_next) {
+        compacted_next_ids.insert(sst->id());
+    }
+
+    std::vector<std::shared_ptr<SSTable>> updated_next;
+    for (const auto& sst : levels_[next_lvl]) {
+        if (!compacted_next_ids.contains(sst->id())) {
+            updated_next.push_back(sst);
+        }
+    }
+    updated_next.insert(updated_next.end(), merged.new_sstables.begin(), merged.new_sstables.end());
+    std::sort(updated_next.begin(), updated_next.end(),
+              [](const auto& a, const auto& b) { return a->min_key() < b->min_key(); });
+
+    for (const auto& sst : inputs) {
+        std::error_code ec;
+        std::filesystem::remove(sst->path(), ec);
+    }
+
+    levels_[level].erase(levels_[level].begin());
+    levels_[next_lvl] = std::move(updated_next);
+    ++total_compactions_;
 }
 
 std::optional<std::string> DB::get(const std::string& key) const {
-    // 1. Always check Active MemTable in RAM first (newest data)
+    // 1. Active MemTable in RAM
     auto mem_entry = active_memtable_->get(key);
     if (mem_entry.has_value()) {
         return mem_entry->is_deleted ? std::nullopt : std::optional<std::string>(mem_entry->value);
     }
 
-    // 2. Scan L0 SSTables from newest (back) to oldest (front)
-    for (auto it = l0_sstables_.rbegin(); it != l0_sstables_.rend(); ++it) {
+    // 2. L0 SSTables (newest to oldest, may overlap)
+    for (auto it = levels_[0].rbegin(); it != levels_[0].rend(); ++it) {
         auto sst_entry = (*it)->get(key);
         if (sst_entry.has_value()) {
             return sst_entry->is_deleted ? std::nullopt : std::optional<std::string>(sst_entry->value);
+        }
+    }
+
+    // 3. L1..L3 SSTables (strictly sorted & non-overlapping -> binary search 1 candidate file)
+    for (size_t lvl = 1; lvl < MAX_LEVELS; ++lvl) {
+        const auto& files = levels_[lvl];
+        if (files.empty()) continue;
+
+        auto it = std::upper_bound(
+            files.begin(),
+            files.end(),
+            key,
+            [](const std::string& target, const std::shared_ptr<SSTable>& sst) {
+                return target < sst->min_key();
+            });
+
+        if (it != files.begin()) {
+            --it;
+            auto sst_entry = (*it)->get(key);
+            if (sst_entry.has_value()) {
+                return sst_entry->is_deleted ? std::nullopt
+                                             : std::optional<std::string>(sst_entry->value);
+            }
         }
     }
 

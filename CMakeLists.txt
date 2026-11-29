@@ -36,3 +36,6 @@ target_link_libraries(test_l0_flush PRIVATE lsm_core)
 
 add_executable(test_bloom tests/test_bloom.cpp)
 target_link_libraries(test_bloom PRIVATE lsm_core)
+
+add_executable(test_compaction tests/test_compaction.cpp)
+target_link_libraries(test_compaction PRIVATE lsm_core)
