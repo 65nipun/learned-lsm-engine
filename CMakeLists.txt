@@ -42,3 +42,6 @@ target_link_libraries(test_compaction PRIVATE lsm_core)
 
 add_executable(test_concurrency tests/test_concurrency.cpp)
 target_link_libraries(test_concurrency PRIVATE lsm_core)
+
+add_executable(test_learned_filter tests/test_learned_filter.cpp)
+target_link_libraries(test_learned_filter PRIVATE lsm_core)
