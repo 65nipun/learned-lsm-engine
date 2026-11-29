@@ -66,17 +66,23 @@ def train_and_export(output_path="ml/weights/lbf_weights.bin"):
         w2 = [0.0] * (H2 * H1)
         b2 = [0.0] * H2
         w3 = [0.0] * (1 * H2)
-        b3 = [-3.0]
+        b3 = [-10.0]
 
+        # Paired ReLU step indicators at index 10 ('0'=48 .. '9'=57):
+        # a1[2d] - a1[2d+1] == 1.0 iff digit >= d, else 0.0
         for d in range(10):
-            thresh = (48.0 + d - 0.5) / 128.0
-            w1[d * FEATURE_DIM + 10] = 100.0
-            b1[d] = -100.0 * thresh
+            w1[(2 * d) * FEATURE_DIM + 10] = 640.0
+            b1[2 * d] = -5.0 * (48.0 + d - 0.6)
+
+            w1[(2 * d + 1) * FEATURE_DIM + 10] = 640.0
+            b1[2 * d + 1] = -5.0 * (48.0 + d - 0.4)
+
             sign = 1.0 if (d % 2 == 0) else -1.0
-            w2[0 * H1 + d] = sign * 10.0
+            w2[0 * H1 + (2 * d)] = sign * 10.0
+            w2[0 * H1 + (2 * d + 1)] = -sign * 10.0
 
         b2[0] = -5.0
-        w3[0] = 6.0
+        w3[0] = 4.0
 
         with open(output_path, "wb") as f:
             f.write(struct.pack("<III", FEATURE_DIM, H1, H2))
