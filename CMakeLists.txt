@@ -30,3 +30,6 @@ target_link_libraries(test_wal_recovery PRIVATE lsm_core)
 
 add_executable(test_sstable tests/test_sstable.cpp)
 target_link_libraries(test_sstable PRIVATE lsm_core)
+
+add_executable(test_l0_flush tests/test_l0_flush.cpp)
+target_link_libraries(test_l0_flush PRIVATE lsm_core)
