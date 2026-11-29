@@ -32,7 +32,7 @@ int main() {
     lbf.build(positive_keys, 0.5f, 8);
 
     auto serialized = lbf.serialize();
-    auto restored_lbf = lsm::LearnedBloomFilter::deserialize(serialized);
+    auto restored_lbf = lsm::LearnedBloomFilter::deserialize(serialized, lsm::SharedMLPModel::load("ml/weights/lbf_weights.bin"));
 
     for (const auto& k : positive_keys) {
         assert(restored_lbf.might_contain(k));

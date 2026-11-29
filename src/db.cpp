@@ -348,9 +348,16 @@ uint64_t DB::total_compaction_bytes_written() const {
 size_t DB::total_filter_memory_bytes() const {
     std::shared_lock lock(rw_mutex_);
     size_t total = 0;
+    bool has_learned = false;
     for (size_t lvl = 0; lvl < MAX_LEVELS; ++lvl) {
         for (const auto& sst : levels_[lvl]) {
             total += sst->filter_memory_bytes();
+            if (sst->uses_learned_filter()) has_learned = true;
+        }
+    }
+    if (has_learned && !learned_weights_path_.empty()) {
+        if (auto m = SharedMLPModel::load(learned_weights_path_)) {
+            total += m->model_bytes();
         }
     }
     return total;

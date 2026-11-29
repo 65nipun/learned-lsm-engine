@@ -11,6 +11,9 @@ LinUCBScheduler::LinUCBScheduler(double alpha) : alpha_(alpha) {
             A_[i][j] = (i == j) ? 1.0 : 0.0;
         }
     }
+    // Warm-start prior: favor high tombstone density (+1.0) and penalize high overlap (-0.8)
+    b_[2] = 1.0;
+    b_[3] = -0.8;
 }
 
 std::array<double, LinUCBScheduler::DIM> LinUCBScheduler::extract_context(
@@ -103,7 +106,7 @@ size_t LinUCBScheduler::select_candidate(
             var += x[d] * A_inv_x[d];
         }
 
-        const double ucb = mean + alpha_ * std::sqrt(std::max(0.0, var));
+        const double ucb = mean + (0.15 * alpha_) * std::sqrt(std::max(0.0, var));
         if (ucb > best_ucb) {
             best_ucb = ucb;
             best_idx = i;
@@ -119,12 +122,11 @@ double LinUCBScheduler::compute_reward(const CompactionStats& stats) noexcept {
     const double keys_m = static_cast<double>(std::max<uint64_t>(1, stats.keys_merged));
     const double tombs_d = static_cast<double>(stats.tombstones_dropped);
 
-    // Reward shrinking data footprint + purging tombstones, penalize heavy write amplification & time
     const double space_saved_ratio = (read_b - write_b) / read_b;
+    const double write_amp_penalty = 0.4 * (write_b / (16.0 * 1024.0));
     const double tomb_purge_bonus = 0.5 * (tombs_d / keys_m);
-    const double latency_penalty = 0.01 * stats.duration_ms;
 
-    return std::clamp(space_saved_ratio + tomb_purge_bonus - latency_penalty, -1.0, 2.0);
+    return std::clamp(space_saved_ratio + tomb_purge_bonus - write_amp_penalty, -1.0, 2.0);
 }
 
 void LinUCBScheduler::update(const std::array<double, DIM>& context, const CompactionStats& stats) {
