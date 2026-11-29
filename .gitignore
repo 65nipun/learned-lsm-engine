@@ -1,6 +1,8 @@
 build/
+my_lsm_data/
 *.sst
 *.log
+*.wal
 *.db
 .DS_Store
 __pycache__/

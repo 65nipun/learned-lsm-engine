@@ -1,25 +1,74 @@
-#include "lsm/memtable.hpp"
-#include <cassert>
+#include "lsm/db.hpp"
 #include <iostream>
+#include <sstream>
+#include <string>
 
 int main() {
-    lsm::MemTable mem;
+    lsm::DB db("./my_lsm_data");
 
-    mem.put("user_1", "Nipun", 1);
-    mem.put("user_2", "Raj", 2);
-    mem.put("user_1", "Nipun_Updated", 3); // Overwrite in RAM
-    mem.remove("user_2", 4);               // Tombstone delete
+    std::cout << "=== Learned LSM-Tree DB (Step 4: WAL + MemTable Engine) ===\n";
+    std::cout << "Recovered keys: " << db.memtable_count()
+              << " | Current seq: " << db.current_seq() << "\n";
+    std::cout << "Commands:\n"
+              << "  put <key> <value>\n"
+              << "  get <key>\n"
+              << "  del <key>\n"
+              << "  stats\n"
+              << "  exit\n\n";
 
-    auto res1 = mem.get("user_1");
-    assert(res1.has_value() && !res1->is_deleted && res1->value == "Nipun_Updated");
+    std::string line;
+    while (true) {
+        std::cout << "lsm> ";
+        if (!std::getline(std::cin, line)) break;
 
-    auto res2 = mem.get("user_2");
-    assert(res2.has_value() && res2->is_deleted);
+        std::istringstream iss(line);
+        std::string cmd;
+        iss >> cmd;
 
-    auto res3 = mem.get("user_999");
-    assert(!res3.has_value());
+        if (cmd.empty()) continue;
 
-    std::cout << "MemTable tests passed! Entries: " << mem.count()
-              << ", Approx Bytes: " << mem.approx_size_bytes() << "\n";
+        if (cmd == "exit" || cmd == "quit") {
+            break;
+        } else if (cmd == "put") {
+            std::string key, val;
+            iss >> key;
+            std::getline(iss >> std::ws, val);
+            if (key.empty() || val.empty()) {
+                std::cout << "Usage: put <key> <value>\n";
+                continue;
+            }
+            db.put(key, val);
+            std::cout << "OK (seq=" << db.current_seq() << ")\n";
+        } else if (cmd == "get") {
+            std::string key;
+            iss >> key;
+            if (key.empty()) {
+                std::cout << "Usage: get <key>\n";
+                continue;
+            }
+            auto res = db.get(key);
+            if (res.has_value()) {
+                std::cout << "\"" << *res << "\"\n";
+            } else {
+                std::cout << "(nil)\n";
+            }
+        } else if (cmd == "del") {
+            std::string key;
+            iss >> key;
+            if (key.empty()) {
+                std::cout << "Usage: del <key>\n";
+                continue;
+            }
+            db.remove(key);
+            std::cout << "OK (tombstone written, seq=" << db.current_seq() << ")\n";
+        } else if (cmd == "stats") {
+            std::cout << "Keys in MemTable: " << db.memtable_count()
+                      << " | RAM Bytes: " << db.memtable_bytes()
+                      << " | Seq: " << db.current_seq() << "\n";
+        } else {
+            std::cout << "Unknown command: " << cmd << "\n";
+        }
+    }
+
     return 0;
 }
