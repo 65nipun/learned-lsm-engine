@@ -1,6 +1,8 @@
 #pragma once
 
+#include "lsm/bloom_filter.hpp"
 #include "lsm/memtable.hpp"
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -20,7 +22,8 @@ public:
     static std::shared_ptr<SSTable> build_from_memtable(
         const MemTable& memtable,
         const std::filesystem::path& filepath,
-        uint64_t id);
+        uint64_t id,
+        size_t bloom_bits_per_key = 10);
 
     static std::shared_ptr<SSTable> open(const std::filesystem::path& filepath, uint64_t id);
 
@@ -32,6 +35,11 @@ public:
     const std::string& max_key() const noexcept { return max_key_; }
     uint64_t entry_count() const noexcept { return entry_count_; }
     uint64_t file_size_bytes() const noexcept { return file_size_bytes_; }
+    size_t filter_memory_bytes() const noexcept { return bloom_filter_.memory_bytes(); }
+
+    // Metrics to verify Bloom Filter disk seek savings
+    uint64_t disk_seeks() const noexcept { return disk_seeks_.load(); }
+    uint64_t bloom_rejects() const noexcept { return bloom_rejects_.load(); }
 
 private:
     SSTable(std::filesystem::path filepath, uint64_t id)
@@ -45,6 +53,10 @@ private:
     uint64_t data_end_offset_ = 0;
     uint64_t file_size_bytes_ = 0;
     std::vector<IndexEntry> sparse_index_;
+    BloomFilter bloom_filter_;
+
+    mutable std::atomic<uint64_t> disk_seeks_{0};
+    mutable std::atomic<uint64_t> bloom_rejects_{0};
 };
 
 } // namespace lsm

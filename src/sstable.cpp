@@ -6,14 +6,16 @@
 namespace lsm {
 
 namespace {
-constexpr uint64_t SSTABLE_MAGIC = 0x4C534D5353543031ULL;
+constexpr uint64_t SSTABLE_MAGIC = 0x4C534D5353543032ULL; // "LSMSST02" (with Bloom Filter)
 constexpr size_t SPARSE_INTERVAL = 32;
+constexpr size_t FOOTER_SIZE = 32; // [index_offset][filter_offset][entry_count][magic]
 } // namespace
 
 std::shared_ptr<SSTable> SSTable::build_from_memtable(
     const MemTable& memtable,
     const std::filesystem::path& filepath,
-    uint64_t id) {
+    uint64_t id,
+    size_t bloom_bits_per_key) {
 
     const auto& entries = memtable.entries();
     if (entries.empty()) {
@@ -29,7 +31,9 @@ std::shared_ptr<SSTable> SSTable::build_from_memtable(
     sst->min_key_ = entries.begin()->first;
     sst->max_key_ = entries.rbegin()->first;
     sst->entry_count_ = entries.size();
+    sst->bloom_filter_ = BloomFilter(entries.size(), bloom_bits_per_key);
 
+    // 1. Write Data Section & populate Bloom Filter + Sparse Index
     size_t idx = 0;
     for (const auto& [key, entry] : entries) {
         const auto current_offset = static_cast<uint64_t>(out.tellp());
@@ -37,6 +41,7 @@ std::shared_ptr<SSTable> SSTable::build_from_memtable(
         if (idx % SPARSE_INTERVAL == 0) {
             sst->sparse_index_.push_back(IndexEntry{key, current_offset});
         }
+        sst->bloom_filter_.add(key);
 
         const uint8_t deleted_flag = entry.is_deleted ? 1 : 0;
         const auto key_len = static_cast<uint32_t>(key.size());
@@ -53,6 +58,7 @@ std::shared_ptr<SSTable> SSTable::build_from_memtable(
         ++idx;
     }
 
+    // 2. Write Sparse Index Block
     const auto index_offset = static_cast<uint64_t>(out.tellp());
     sst->data_end_offset_ = index_offset;
 
@@ -72,7 +78,17 @@ std::shared_ptr<SSTable> SSTable::build_from_memtable(
         out.write(reinterpret_cast<const char*>(&item.offset), sizeof(item.offset));
     }
 
+    // 3. Write Bloom Filter Block
+    const auto filter_offset = static_cast<uint64_t>(out.tellp());
+    const auto filter_bytes = sst->bloom_filter_.serialize();
+    const auto filter_len = static_cast<uint32_t>(filter_bytes.size());
+    out.write(reinterpret_cast<const char*>(&filter_len), sizeof(filter_len));
+    out.write(reinterpret_cast<const char*>(filter_bytes.data()),
+              static_cast<std::streamsize>(filter_len));
+
+    // 4. Write 32-byte Footer at EOF
     out.write(reinterpret_cast<const char*>(&index_offset), sizeof(index_offset));
+    out.write(reinterpret_cast<const char*>(&filter_offset), sizeof(filter_offset));
     out.write(reinterpret_cast<const char*>(&sst->entry_count_), sizeof(sst->entry_count_));
     out.write(reinterpret_cast<const char*>(&SSTABLE_MAGIC), sizeof(SSTABLE_MAGIC));
 
@@ -88,16 +104,18 @@ std::shared_ptr<SSTable> SSTable::open(const std::filesystem::path& filepath, ui
     }
 
     const auto file_size = static_cast<uint64_t>(in.tellg());
-    if (file_size < 24) {
+    if (file_size < FOOTER_SIZE) {
         throw std::runtime_error("Corrupted SSTable: " + filepath.string());
     }
 
-    in.seekg(static_cast<std::streamoff>(file_size - 24));
+    in.seekg(static_cast<std::streamoff>(file_size - FOOTER_SIZE));
     uint64_t index_offset = 0;
+    uint64_t filter_offset = 0;
     uint64_t entry_count = 0;
     uint64_t magic = 0;
 
     in.read(reinterpret_cast<char*>(&index_offset), sizeof(index_offset));
+    in.read(reinterpret_cast<char*>(&filter_offset), sizeof(filter_offset));
     in.read(reinterpret_cast<char*>(&entry_count), sizeof(entry_count));
     in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
 
@@ -110,6 +128,7 @@ std::shared_ptr<SSTable> SSTable::open(const std::filesystem::path& filepath, ui
     sst->entry_count_ = entry_count;
     sst->data_end_offset_ = index_offset;
 
+    // Load Sparse Index into RAM
     in.seekg(static_cast<std::streamoff>(index_offset));
 
     uint32_t min_len = 0;
@@ -136,13 +155,31 @@ std::shared_ptr<SSTable> SSTable::open(const std::filesystem::path& filepath, ui
         sst->sparse_index_.push_back(IndexEntry{std::move(k), off});
     }
 
+    // Load Bloom Filter into RAM
+    in.seekg(static_cast<std::streamoff>(filter_offset));
+    uint32_t filter_len = 0;
+    in.read(reinterpret_cast<char*>(&filter_len), sizeof(filter_len));
+    std::vector<uint8_t> filter_buf(filter_len);
+    in.read(reinterpret_cast<char*>(filter_buf.data()), static_cast<std::streamsize>(filter_len));
+    sst->bloom_filter_ = BloomFilter::deserialize(filter_buf);
+
     return sst;
 }
 
 std::optional<Entry> SSTable::get(const std::string& key) const {
+    // 1. Fast min/max range reject in RAM
     if (key < min_key_ || key > max_key_ || sparse_index_.empty()) {
         return std::nullopt;
     }
+
+    // 2. Bloom Filter check in RAM — avoids touching disk ~99% of the time on missing keys
+    if (!bloom_filter_.might_contain(key)) {
+        bloom_rejects_.fetch_add(1, std::memory_order_relaxed);
+        return std::nullopt;
+    }
+
+    // 3. Binary search Sparse Index in RAM and seek on disk
+    disk_seeks_.fetch_add(1, std::memory_order_relaxed);
 
     auto it = std::upper_bound(
         sparse_index_.begin(),

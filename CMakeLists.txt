@@ -33,3 +33,6 @@ target_link_libraries(test_sstable PRIVATE lsm_core)
 
 add_executable(test_l0_flush tests/test_l0_flush.cpp)
 target_link_libraries(test_l0_flush PRIVATE lsm_core)
+
+add_executable(test_bloom tests/test_bloom.cpp)
+target_link_libraries(test_bloom PRIVATE lsm_core)
