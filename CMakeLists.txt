@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.24)
+project(LearnedLSM VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(lsm_core
+    src/wal.cpp
+    src/memtable.cpp
+    src/sstable.cpp
+    src/bloom_filter.cpp
+    src/learned_filter.cpp
+    src/compaction.cpp
+    src/bandit_scheduler.cpp
+    src/db.cpp
+)
+
+target_include_directories(lsm_core PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(lsm_core PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(lsm_cli src/main.cpp)
+target_link_libraries(lsm_cli PRIVATE lsm_core)
+
+add_executable(ycsb_bench benchmarks/ycsb_bench.cpp)
+target_link_libraries(ycsb_bench PRIVATE lsm_core)
