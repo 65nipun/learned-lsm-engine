@@ -33,7 +33,7 @@ void SSTable::Iterator::next() {
     uint32_t key_len = 0;
     uint32_t val_len = 0;
 
-    if (!in.read(reinterpret_cast<char*>(&seq), sizeof(seq)) ||
+    if (!in_.read(reinterpret_cast<char*>(&seq), sizeof(seq)) ||
         !in_.read(reinterpret_cast<char*>(&deleted_flag), sizeof(deleted_flag)) ||
         !in_.read(reinterpret_cast<char*>(&key_len), sizeof(key_len))) {
         valid_ = false;
@@ -312,14 +312,14 @@ std::optional<Entry> SSTable::get(const std::string& key) const {
         uint32_t key_len = 0;
         uint32_t val_len = 0;
 
-        if (!in.read(reinterpret_cast<char*>(&seq), sizeof(seq))) break;
-        if (!in.read(reinterpret_cast<char*>(&deleted_flag), sizeof(deleted_flag))) break;
-        if (!in.read(reinterpret_cast<char*>(&key_len), sizeof(key_len))) break;
+        if (!in_.read(reinterpret_cast<char*>(&seq), sizeof(seq))) break;
+        if (!in_.read(reinterpret_cast<char*>(&deleted_flag), sizeof(deleted_flag))) break;
+        if (!in_.read(reinterpret_cast<char*>(&key_len), sizeof(key_len))) break;
 
         std::string curr_key(key_len, '\0');
-        if (!in.read(curr_key.data(), static_cast<std::streamsize>(key_len))) break;
+        if (!in_.read(curr_key.data(), static_cast<std::streamsize>(key_len))) break;
 
-        if (!in.read(reinterpret_cast<char*>(&val_len), sizeof(val_len))) break;
+        if (!in_.read(reinterpret_cast<char*>(&val_len), sizeof(val_len))) break;
 
         if (curr_key == key) {
             std::string val(val_len, '\0');
